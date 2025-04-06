@@ -11,12 +11,14 @@ from app.models.state import AgentState
 from app.agents.orchestrator import OrchestratorAgent
 from app.agents.planner import PlannerAgent
 from app.agents.executor import ExecutorAgent
+from app.agents.interactive import InteractiveAgent
 
 
 # Initialize agents
 orchestrator = OrchestratorAgent()
 planner = PlannerAgent()
 executor = ExecutorAgent()
+interactive = InteractiveAgent()
 
 UPLOADS_DIR = os.getenv("UPLOADS_DIR", "/app/uploads")
 
@@ -85,6 +87,39 @@ def chat_node(state: AgentState) -> AgentState:
     return {
         **state,
         "messages": state["messages"] + [AIMessage(content=response)],
+        "next_agent": None
+    }
+
+
+def interactive_node(state: AgentState) -> AgentState:
+    """Handle interactive mode - simple queries with tool execution."""
+    last_message = state["messages"][-1]
+    user_message = last_message.content if hasattr(last_message, 'content') else str(last_message)
+    user_message_str = normalize_user_message(user_message)
+    # Check if we need clarification
+    needs_info, question = interactive.needs_more_info(user_message_str, state.get("available_files", []))
+
+    if needs_info:
+        # Ask clarifying question
+        return {
+            **state,
+            "messages": state["messages"] + [AIMessage(content=question)],
+            "next_agent": None,
+            "requires_approval": False
+        }
+
+    # Process the query
+    result = interactive.process_query(
+        user_message_str,
+        available_files=state.get("available_files", []),
+        context={"mode": "interactive"}
+    )
+
+    # Add response to messages
+    return {
+        **state,
+        "messages": state["messages"] + [AIMessage(content=result["response"])],
+        "results": state.get("results", []) + [result],
         "next_agent": None
     }
 
@@ -220,6 +255,7 @@ def create_workflow() -> StateGraph:
     # Add nodes
     workflow.add_node("orchestrator", orchestrator_node)
     workflow.add_node("chat", chat_node)
+    workflow.add_node("interactive", interactive_node)
     workflow.add_node("planning", planning_node)
     workflow.add_node("executor", executor_node)
 
@@ -232,12 +268,14 @@ def create_workflow() -> StateGraph:
         route_after_orchestrator,
         {
             "chat": "chat",
+            "interactive": "interactive",
             "planning": "planning"
         }
     )
 
     # Terminal edges
     workflow.add_edge("chat", END)
+    workflow.add_edge("interactive", END)
 
     # Planning to execution
     workflow.add_edge("planning", "executor")
