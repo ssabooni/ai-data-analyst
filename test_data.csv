@@ -1,0 +1,11 @@
+employee_id,name,department,salary,hire_date
+1,John Smith,Engineering,85000,2020-01-15
+2,Jane Doe,Marketing,72000,2019-06-20
+3,Bob Johnson,Engineering,92000,2018-03-10
+4,Alice Williams,Sales,68000,2021-02-28
+5,Charlie Brown,Engineering,78000,2020-11-05
+6,Diana Prince,Marketing,75000,2019-09-12
+7,Eve Anderson,Sales,71000,2021-05-18
+8,Frank Miller,Engineering,95000,2017-07-22
+9,Grace Lee,Marketing,69000,2020-08-30
+10,Henry Davis,Sales,73000,2021-01-10
