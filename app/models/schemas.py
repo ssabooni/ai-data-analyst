@@ -1,5 +1,27 @@
-from typing import List, Optional, Dict, Any, Literal
+from typing import List, Optional, Dict, Any, Literal, TypedDict, Union, TYPE_CHECKING
 from pydantic import BaseModel, Field
+
+# Import ToolCall only for type checking to avoid runtime import issues
+if TYPE_CHECKING:  # pragma: no cover - typing-only import
+    from langchain_core.messages.tool import ToolCall  # type: ignore
+else:
+    ToolCall = dict  # runtime fallback so code can execute without langchain types
+
+
+class ToolTask(TypedDict, total=False):
+    """TypedDict for executor task payloads.
+
+    Keys:
+      - tool_name: name of the tool to call (required for valid tasks)
+      - tool_args: Union[str, dict, ToolCall] accepted by BaseTool.invoke
+      - requires_approval: optional boolean indicating manual approval
+      - id: optional identifier for the task
+    """
+
+    tool_name: str
+    tool_args: Union[str, Dict[str, Any], 'ToolCall']
+    requires_approval: bool
+    id: Optional[str]
 
 
 class Task(BaseModel):

@@ -1,5 +1,6 @@
 """Executor agent that executes individual tasks."""
 from typing import Dict, Any, List
+from app.models.schemas import ToolTask
 from langchain_core.tools import BaseTool
 from app.tools.file_tools import (
     get_file_tools,
@@ -27,7 +28,7 @@ class ExecutorAgent:
         # Track tools that require approval
         self.approval_required_tools = set(FILE_APPROVAL_TOOLS + CSV_APPROVAL_TOOLS)
 
-    def execute_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
+    def execute_task(self, task: ToolTask) -> Dict[str, Any]:
         """Execute a single task.
 
         Args:
@@ -72,7 +73,7 @@ class ExecutorAgent:
                 "result": None
             }
 
-    def requires_approval(self, task: Dict[str, Any]) -> bool:
+    def requires_approval(self, task: ToolTask) -> bool:
         """Check if a task requires approval.
 
         Args:
@@ -84,7 +85,7 @@ class ExecutorAgent:
         tool_name = task.get("tool_name")
         return tool_name in self.approval_required_tools or task.get("requires_approval", False)
 
-    def validate_task(self, task: Dict[str, Any]) -> tuple[bool, str]:
+    def validate_task(self, task: ToolTask) -> tuple[bool, str]:
         """Validate a task before execution.
 
         Args:
@@ -100,9 +101,6 @@ class ExecutorAgent:
 
         if tool_name not in self.tools:
             return False, f"Tool not found: {tool_name}"
-
-        tool = self.tools[tool_name]
-        tool_args = task.get("tool_args", {})
 
         try:
             return True, ""
