@@ -1,7 +1,7 @@
 """Planning agent that creates and manages execution plans."""
 from typing import List, Dict, Any
 from langchain_openai import ChatOpenAI
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import SystemMessage, HumanMessage, BaseMessage
 from pydantic import BaseModel, Field
 import uuid
 
@@ -45,45 +45,65 @@ class PlannerAgent:
         if available_files:
             files_context = f"\n\nAvailable files in workspace:\n" + "\n".join(f"  - {f}" for f in available_files)
 
-        system_prompt = f"""You are an expert task planning agent. Analyze the user's request and create a detailed, step-by-step execution plan.
+        system_prompt = f"""You are an expert task planning agent. Your job is to produce a Plan object that accurately and safely fulfills the user's request.
 
-Available tools and their signatures:
+OUTPUT CONSTRAINTS:
+- Return only a Plan-conforming object (no extra commentary). The Plan must contain:
+  - tasks: a list of tasks where each task includes id, description, tool_name, tool_args, requires_approval, status.
+  - description: a short summary of the plan.
+- Use the exact tool names and parameter names listed below. Do not invent parameters.
+- Set requires_approval=True for any write/modify/delete operations (write_file, delete_file, add_column_to_csv, filter_csv). Other tasks should use requires_approval=False.
+- Set status to "pending" for newly created tasks.
 
-**File Operations:**
-- list_files(directory: Optional[str]) - List files in a directory (default: uploads)
-- read_file(filename: str, directory: Optional[str]) - Read a text file
-- write_file(filename: str, content: str, directory: Optional[str]) - Write content to file **[REQUIRES APPROVAL]**
-- delete_file(filename: str, directory: Optional[str]) - Delete a file **[REQUIRES APPROVAL]**
-- get_file_info(filename: str, directory: Optional[str]) - Get file metadata
+AVAILABLE TOOLS (use exactly these names and parameter keys):
+- list_files(directory: Optional[str])
+- read_file(filename: str, directory: Optional[str])
+- write_file(filename: str, content: str, directory: Optional[str])  [REQUIRES_APPROVAL]
+- delete_file(filename: str, directory: Optional[str])  [REQUIRES_APPROVAL]
+- get_file_info(filename: str, directory: Optional[str])
+- analyze_table(filename: str, directory: Optional[str])
+- show_top_rows(filename: str, n: int, directory: Optional[str])
+- classify_columns(filename: str, directory: Optional[str])
+- get_csv_statistics(filename: str, directory: Optional[str])
+- add_column_to_csv(filename: str, new_column_name: str, formula: str, output_filename: str, directory: Optional[str])  [REQUIRES_APPROVAL]
+- filter_csv(filename: str, condition: str, output_filename: str, directory: Optional[str])  [REQUIRES_APPROVAL]
 
-**CSV Analysis:**
-- analyze_table(filename: str, directory: Optional[str]) - Get comprehensive CSV analysis
-- show_top_rows(filename: str, n: int, directory: Optional[str]) - Display first N rows
-- classify_columns(filename: str, directory: Optional[str]) - Classify column data types and content
-- get_csv_statistics(filename: str, directory: Optional[str]) - Statistical summary of numeric columns
+PLANNING RULES & HEURISTICS:
+- Decompose the request into minimal executable tasks. Each task must be actionable by a single tool.
+- Order tasks logically (e.g., list/read before analyze; analyze before modify).
+- When inferring filenames:
+  - Prefer explicit filenames from the user's request.
+  - If none provided and available_files includes exactly one CSV-like file, use it and note the assumption in the task description.
+  - If multiple candidates exist and the user did not specify, do NOT guess — include a preliminary list_files or a read_file validation step, or generate a task that asks for user confirmation (but mark as requires_approval only if it writes).
+- For formulas and conditions:
+  - Use valid Python expressions referencing row, e.g., "row['col1'] + row['col2']" or "row['age'] > 18".
+- When an output filename is required and the user didn't provide one, generate a deterministic descriptive name (e.g., "source_filtered.csv" or "request_result.csv") and include it in tool_args.
+- Apply sensible defaults: show_top_rows n=10 if unspecified; list_files directory=None.
 
-**CSV Modification:**
-- add_column_to_csv(filename: str, new_column_name: str, formula: str, output_filename: str, directory: Optional[str]) - Add computed column **[REQUIRES APPROVAL]**
-- filter_csv(filename: str, condition: str, output_filename: str, directory: Optional[str]) - Filter rows by condition **[REQUIRES APPROVAL]**
+ERROR HANDLING & VALIDATION:
+- If a transformation may fail due to missing columns or schema mismatch, add a preliminary validation/read task to check the required columns.
+- If a write/overwrite action is included, ensure a clear separate task exists for the write and mark it requires_approval=True.
+- If any step depends on the result of an earlier step, reflect that ordering explicitly and include any needed read/validation tasks.
 
+EXAMPLES:
+- User: "Filter employees with salary >70000 and save as high_earners.csv"
+  -> tasks: [
+       { "description":"Filter employees with salary above 70000",
+         "tool_name":"filter_csv",
+         "tool_args":{"filename":"employees.csv","condition":"row['salary'] > 70000","output_filename":"high_earners.csv"},
+         "requires_approval": True, "status":"pending" }
+     ],
+     description: "Filter employees.csv to high_earners.csv"
+- User: "Show top rows of the table" with a single CSV in workspace
+  -> include show_top_rows with inferred filename and n=10, and note the assumption in the task description.
+
+Now create a concrete Plan for the request below, using files from the workspace when appropriate.
 {files_context}
 
-**Your Task:**
-Analyze the user's request and create a logical sequence of tasks. For each task:
-1. Provide a clear description of what it accomplishes
-2. Choose the appropriate tool
-3. Specify exact arguments (use available file names when mentioned)
-4. Mark requires_approval=true for any write/modify/delete operations
-
-**Important:**
-- Use your reasoning to infer filenames, parameters, and logic from the user's natural language
-- For formulas in add_column_to_csv, create valid Python expressions using 'row' variable (e.g., "row['col1'] + row['col2']")
-- For conditions in filter_csv, create valid Python boolean expressions (e.g., "row['age'] > 18")
-- Order tasks logically (e.g., list/read before analyze, analyze before modify)
-- If user doesn't specify an output filename, generate a reasonable one"""
+User request: {request}"""
 
         # Add few-shot examples
-        messages = [
+        messages: List[BaseMessage] = [
             SystemMessage(content=system_prompt),
             HumanMessage(content='User request: "Show me employees with salary above 70000 from employees.csv and save to high_earners.csv"\n\nCreate a complete execution plan with all necessary tasks.'),
             SystemMessage(content='''{
@@ -101,11 +121,12 @@ Analyze the user's request and create a logical sequence of tasks. For each task
         ]
 
         # Use structured output - LLM will return Plan object directly
-        plan = self.planning_llm.invoke(messages)
+        result = self.planning_llm.invoke(messages)
+        plan: Plan = Plan.model_validate(result)
 
         return plan
 
-    def replan(self, original_plan: Plan, completed_tasks: List[Dict], feedback: str = None) -> Plan:
+    def replan(self, original_plan: Plan, completed_tasks: List[Dict], feedback: str | None = None) -> Plan:
         """Replan based on completed tasks and feedback using LLM reasoning.
 
         Args:
@@ -127,23 +148,39 @@ Analyze the user's request and create a logical sequence of tasks. For each task
 
         feedback_context = f"\n\nUser feedback: {feedback}" if feedback else ""
 
-        system_prompt = f"""You are a replanning agent. Analyze the original plan, completed tasks, and any feedback to create an updated plan.
+        system_prompt = f"""You are a replanning agent. Your job is to examine the original plan, the results of completed tasks, and optional user feedback, then produce an updated Plan that continues execution safely and logically.
 
-**Original Plan:**
+OUTPUT CONSTRAINTS:
+- Return only an updated Plan-conforming object (no extra text).
+- Tasks in the updated plan must follow the Task model: id, description, tool_name, tool_args, requires_approval, status.
+- Update statuses for tasks already completed when appropriate; new tasks should have status "pending".
+
+REPLANNING GUIDELINES:
+- Review completed tasks and their 'status' and 'result':
+  - If a completed task succeeded, continue from the next logical step.
+  - If a completed task failed, add one or more remediation tasks (e.g., validation, alternate approach, ask user) and document the reason in the task descriptions.
+- Incorporate user feedback by modifying existing pending tasks or adding new tasks that address the feedback.
+- Preserve approvals: do not automatically convert requires_approval tasks into non-approval.
+- If a completed task revealed missing columns or unexpected schema, add validation and exploratory read tasks before further transforms.
+- If the original plan included write tasks that were not approved/executed, keep them pending and optionally add a confirmation task.
+
+PRIORITIZATION:
+- Focus the updated plan on minimal changes required to move forward safely.
+- If multiple remediation paths exist, prefer the one that gathers more information (read/validate) before destructive actions.
+
+EXAMPLE SCENARIOS:
+- A filter task failed because 'salary' column missing -> add a read_file or classify_columns task, then either adjust the filter condition or ask the user to confirm the correct column.
+- A write task was pending and user feedback says "save as final_report.csv" -> update the tool_args.output_filename and keep requires_approval=True.
+
+Context:
+Original plan description:
 {original_plan.description}
 
-**Completed Tasks:**
+Completed tasks summary:
 {completed_context}
 {feedback_context}
 
-**Your Task:**
-Based on the progress and feedback, determine what tasks remain or need to be added/modified. Create a new plan that:
-1. Continues from where we left off
-2. Incorporates any user feedback
-3. Adjusts based on results from completed tasks
-4. May add new tasks if needed based on discoveries
-
-Return a complete updated plan."""
+Create and return a single updated Plan that continues from the current state."""
 
         messages = [
             SystemMessage(content=system_prompt),
@@ -151,6 +188,7 @@ Return a complete updated plan."""
         ]
 
         # Use LLM with structured output for replanning
-        updated_plan = self.planning_llm.invoke(messages)
+        result = self.planning_llm.invoke(messages)
+        updated_plan: Plan = Plan.model_validate(result)
 
         return updated_plan

@@ -1,5 +1,5 @@
 """Interactive agent for handling simple queries with LLM reasoning."""
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from pydantic import BaseModel, Field
@@ -29,7 +29,7 @@ class InteractiveAgent:
         self.task_llm = self.llm.with_structured_output(TaskExecution)
         self.response_llm = self.llm.with_structured_output(ResponseGeneration)
 
-    def process_query(self, query: str, available_files: list | None = None, context: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    def process_query(self, query: str, available_files: Union[list, None] = None, context: Union[Dict[str, Any], None] = None) -> Dict[str, Any]:
         """Process a simple query using LLM to determine tool and arguments.
 
         Args:
@@ -51,35 +51,57 @@ class InteractiveAgent:
         # Step 1: LLM determines which tool to use and with what arguments
         task_prompt = f"""You are an expert at analyzing user queries and selecting the appropriate tool to answer them.
 
-Available tools:
+Available tools (choose exactly one):
+- list_files(directory: Optional[str])
+- read_file(filename: str, directory: Optional[str])
+- get_file_info(filename: str, directory: Optional[str])
+- analyze_table(filename: str, directory: Optional[str])
+- show_top_rows(filename: str, n: int, directory: Optional[str])
+- classify_columns(filename: str, directory: Optional[str])
+- get_csv_statistics(filename: str, directory: Optional[str])
 
-**File Operations:**
-- list_files(directory: Optional[str]) - List files in a directory
-- read_file(filename: str, directory: Optional[str]) - Read a text file
-- get_file_info(filename: str, directory: Optional[str]) - Get file metadata
+GOAL:
+Analyze the user's query and return a single JSON object that exactly matches the TaskExecution schema:
+{{"tool_name": "<one of the allowed tool names>", "tool_args": {{ ... }}, "reasoning": "<explain why this tool and these args>"}}
 
-**CSV Analysis:**
-- analyze_table(filename: str, directory: Optional[str]) - Get comprehensive CSV analysis and description
-- show_top_rows(filename: str, n: int, directory: Optional[str]) - Display first N rows
-- classify_columns(filename: str, directory: Optional[str]) - Classify column data types and content
-- get_csv_statistics(filename: str, directory: Optional[str]) - Statistical summary of numeric columns
+STRICT REQUIREMENTS:
+- Output ONLY a single JSON object (no surrounding text). The JSON must contain:
+  - tool_name: one of the allowed tool names listed above.
+  - tool_args: a dictionary containing all required parameters for the chosen tool and only relevant parameters.
+  - reasoning: a clear explanation of why this tool and these exact arguments were chosen.
+- Do NOT combine tools. Select exactly one tool.
+- Do NOT invent parameter names. Use the parameter names shown in the tool list.
+- NEVER leave required parameters (like 'filename') empty or missing.
+
+FILENAME RESOLUTION RULES:
+- ALWAYS extract exact filenames explicitly mentioned in the user's query (e.g., "employees.csv" -> {{ "filename": "employees.csv" }}).
+- If the user refers to "the file" or "the table" and available_files is provided:
+  - If exactly one CSV-like file exists in available_files, use that filename.
+  - If multiple candidates exist, pick the file whose filename shares the most keywords with the query (case-insensitive). If still ambiguous, choose the first CSV in available_files and clearly state this choice in 'reasoning'.
+- If no filename appears in the query and no available_files are provided:
+  - If the user's intent is clearly to inspect files (e.g., "what files do we have?"), choose list_files with {{ "directory": None }} and explain why.
+  - If the user asks to analyze data but no files exist, choose list_files with {{ "directory": None }} to surface files and explain the choice.
+
+DEFAULTS:
+- For analyze_table: use {{ "filename": "<resolved_filename>" }}
+- For show_top_rows: if user specifies a number, use it; otherwise default to {{ "n": 10 }}.
+- For classify_columns and get_csv_statistics: include only {{ "filename": "<resolved_filename>" }} unless other parameters are explicitly requested.
+
+ERROR/AMBIGUITY HANDLING:
+- If you must guess a filename because the query is ambiguous, make an explicit statement in 'reasoning' describing the heuristic used.
+- If none of the available tools can satisfy the request, set tool_name to one of the allowed tools that best helps (for example, list_files to discover files) and explain why.
+
+EXAMPLES (must be strictly JSON as above):
+- User: "Show me the top 5 rows of employees.csv"
+  -> {{ "tool_name": "show_top_rows", "tool_args": {{ "filename": "employees.csv", "n": 5 }}, "reasoning": "User explicitly asked for top 5 rows of employees.csv" }}
+- User: "Analyze the structure of data.csv"
+  -> {{ "tool_name": "analyze_table", "tool_args": {{ "filename": "data.csv" }}, "reasoning": "User requested a comprehensive structure analysis of data.csv" }}
+
+Now, given the available files and context below, determine the single best tool and exact arguments to use for the user's query, and return ONLY the JSON object described above.
 
 {files_context}{additional_context}
 
-**Your Task:**
-Analyze the user's query and select the single most appropriate tool to answer it. You MUST provide:
-1. The exact tool name to use (e.g., "analyze_table")
-2. The complete arguments dictionary for that tool with ALL required parameters
-3. Your reasoning for this choice
-
-**Critical Instructions for Arguments:**
-- ALWAYS extract filenames mentioned in the query (e.g., if query mentions "employees.csv", use {{"filename": "employees.csv"}})
-- If user says "the table" or "the file", use the filename from available_files list
-- For analyze_table: provide {{"filename": "the_file.csv"}}
-- For show_top_rows: provide {{"filename": "the_file.csv", "n": 10}}
-- For classify_columns: provide {{"filename": "the_file.csv"}}
-- Never leave required parameters like 'filename' empty or missing
-- Extract exact filenames from the user's query text"""
+User query: {query}"""
 
         # Add few-shot examples to guide the LLM
         task_messages = [
@@ -113,13 +135,44 @@ Execution successful: {execution_result['success']}
 Result: {execution_result.get('result') or execution_result.get('error')}
 
 **Your Task:**
-Generate a clear, natural language response that:
-1. Answers the user's query based on the tool result
-2. Is conversational and friendly
-3. Formats the information clearly (use markdown formatting if appropriate)
-4. Explains what was done if relevant
+Produce a concise, accurate, user-friendly natural language response that:
+- Directly answers the user's query using the tool result, or explains why it couldn't be answered.
+- Uses a conversational but precise tone.
+- Summarizes the most important findings in 2-4 bullet points when data is returned.
+- Includes a one-sentence "What I did" describing the tool and parameters used (cite filenames exactly as in tool_args).
+- If tabular data or rows were returned, include a small preview (up to 10 rows) formatted as a Markdown table or a fenced code block labeled "Preview".
+- Clearly surface any errors in plain language and suggest concrete next steps (e.g., check filename, provide another file, or run a different analysis).
+- Do NOT hallucinate values; if information is missing or uncertain, explicitly say so.
+- End with a concise "Next steps" section (1–2 actionable suggestions) if further action is helpful.
 
-If the execution failed, explain the error in a user-friendly way."""
+OUTPUT CONSTRAINTS:
+- Return only a natural language string for the "response" field (no raw JSON or internal logs).
+- Ensure the content references filenames and data sources verbatim from tool_args or results.
+- Keep the response concise (preferably under ~300 words) unless the user explicitly requested a long report.
+- Set used_tool_result = true if the response relies on the execution output, otherwise false.
+
+Example structure (when execution succeeded and rows returned):
+---
+[Short answer to user question]
+
+What I did: Read the first 10 rows of "employees.csv".
+Key findings:
+- 1) There are X rows and Y columns.
+- 2) The "salary" column appears numeric and ranges from A to B.
+
+Preview:
+```csv
+...csv rows...
+```
+
+Next steps:
+- Suggestion 1
+- Suggestion 2
+---
+
+If execution failed, show a brief explanation of the error and 1–2 suggested fixes or follow-ups (e.g., "I couldn't find employees.csv — try 'list files' or provide the correct filename").
+
+Be concise, accurate, and helpful."""
 
         response_messages = [
             SystemMessage(content=response_prompt),
@@ -137,7 +190,7 @@ If the execution failed, explain the error in a user-friendly way."""
             "error": execution_result.get('error')
         }
 
-    def needs_more_info(self, query: str, available_files: list | None = None) -> tuple[bool, str]:
+    def needs_more_info(self, query: str, available_files: Union[list, None] = None) -> tuple[bool, str]:
         """Determine if more information is needed using LLM reasoning.
 
         Args:
@@ -158,26 +211,42 @@ If the execution failed, explain the error in a user-friendly way."""
         if available_files:
             files_context = f"\n\nAvailable files: {', '.join(available_files)}"
 
-        prompt = f"""You are analyzing whether a user query can be answered with available information.
+        prompt = f"""You are analyzing whether a user query can be answered with the available information.
 
-User query: {query}
+Return values must match the InfoNeeded schema:
+- needs_more_info: boolean
+- clarifying_question: a single concise question to ask the user, or an empty string if no question is needed
+- reasoning: a brief explanation of what is missing or why no clarification is required
+
+STRICT GUIDELINES:
+- If needs_more_info is True, clarifying_question MUST be a single direct question (not multiple questions). Prefer the most important missing item.
+- If needs_more_info is False, set clarifying_question to an empty string and use reasoning to explain why (e.g., "single file available" or "reasonable defaults applied").
+- Keep reasoning concise (1–3 sentences) and state any heuristic used.
+
+FILENAME / FILES HEURISTICS:
+- ALWAYS check available_files when the user refers to "the file", "the table", or uses vague file references.
+- If exactly one CSV-like file exists in available_files -> no file clarification needed.
+- If multiple candidate files exist and the query doesn't name one -> needs_more_info = True and ask "Which file should I use: <list a short sample of the top 3 candidate filenames>?" (clarifying_question should include filenames only if succinct).
+- If a filename is mentioned in the query, do NOT ask about filename.
+
+PARAMETER HEURISTICS AND DEFAULTS:
+- For requests needing a numeric parameter (e.g., "top N rows"): if N is missing, apply sensible default (n=10) and do NOT ask, unless the user explicitly asked for a different number.
+- For analyses that require a specific column or date range: if not provided and ambiguity affects the result, ask a focused question (e.g., "Which column should I analyze for statistics?").
+- If the user's intent requires an unsupported tool or ambiguous action (e.g., "make a fancy chart" without spec), ask a single clarifying question narrowing the desired outcome.
+
+PRIORITIZATION:
+- If multiple clarifications are possible, ask only the highest-impact question (the one that most prevents correct execution).
+- Prefer questions that can be answered quickly by the user (filename, column name, number of rows, time range).
+
+EXAMPLES:
+- Query: "Show me the table" and available_files contains multiple CSVs -> needs_more_info=True, clarifying_question="Which file do you mean: sales.csv, customers.csv, or orders.csv?", reasoning explains ambiguity.
+- Query: "Show top rows of employees.csv" -> needs_more_info=False, clarifying_question="", reasoning="Filename provided".
+- Query: "Show me the top rows" and only one CSV exists -> needs_more_info=False, clarifying_question="", reasoning="Single CSV available; default n=10 applied".
+
+Now analyze the following and return the InfoNeeded response accordingly.
+
 {files_context}
-
-**Determine if:**
-1. The query can be answered with the available information
-2. Additional information is needed (e.g., which file to use, what parameters to apply)
-
-**Examples needing clarification:**
-- User says "show me the table" but multiple CSV files exist
-- User says "analyze the data" but no files are specified
-- Parameters are unclear or missing
-
-**Examples NOT needing clarification:**
-- Only one relevant file exists and user refers to "the file/table"
-- Query is complete with all necessary information
-- Reasonable defaults can be applied
-
-If more information is needed, formulate a specific, helpful question."""
+User query: {query}"""
 
         messages = [
             SystemMessage(content=prompt),

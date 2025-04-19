@@ -1,5 +1,5 @@
 """Orchestrator agent that routes requests to appropriate sub-agents."""
-from typing import Literal, Dict, Any
+from typing import Literal, Dict, Any, Union
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
@@ -26,7 +26,7 @@ class OrchestratorAgent:
         self.llm = ChatOpenAI(model=model, temperature=0)
         self.classifier_llm = self.llm.with_structured_output(IntentClassification)
 
-    def classify_intent(self, message: str, available_files: list = None) -> IntentClassification:
+    def classify_intent(self, message: str, available_files: list | None = None) -> IntentClassification:
         """Classify user intent to determine routing.
 
         Args:
@@ -42,25 +42,37 @@ class OrchestratorAgent:
 
         system_prompt = f"""You are an intent classification agent. Your job is to analyze user requests and determine the appropriate mode of operation.
 
-Modes:
-1. **chat**: General conversation, greetings, or questions that don't require file operations or complex tasks
-   - Examples: "Hello", "How are you?", "What can you do?"
+OUTPUT CONSTRAINTS:
+- Return content that maps directly to the IntentClassification schema:
+  - mode: one of "chat", "interactive", or "planning"
+  - reasoning: 1-2 concise sentences explaining the decision and key signals
+  - requires_plan: boolean indicating whether the request needs an explicit multi-step plan or human approval
+- Be concise and factual. Do NOT include extra text outside the structured response.
 
-2. **interactive**: Questions or simple tasks that can be executed immediately without creating a plan
-   - Examples: "What is this table about?", "Show me top 10 rows", "Classify columns in data.csv"
-   - These may require asking clarifying questions if information is missing
-   - Typically read-only operations or single-step tasks
+MODES (short):
+1. chat: greetings, general questions, or conversational requests that do not require file access, analysis, or actions.
+2. interactive: single-step, read-only, or simple queries that can be executed immediately (e.g., list files, show rows, get stats).
+3. planning: multi-step workflows, write operations, file modifications, or any task that requires designing and approving a plan.
 
-3. **planning**: Complex tasks that require multiple steps or write operations
-   - Examples: "Add a column to the table and save it as test.csv", "Analyze data.csv and create a summary report"
-   - Requires creating a plan with multiple tasks
-   - Often involves write operations that need approval
+DECISION HEURISTICS:
+- Choose "planning" if the request:
+  - involves writing/modifying files, saving output, or chaining several dependent steps, OR
+  - explicitly asks to produce a report requiring multiple distinct analyses, OR
+  - requests operations that should require human approval (deleting data, overwriting files).
+- Choose "interactive" if the request:
+  - is a single-step analysis or read operation on a file (e.g., "show top 10 rows", "classify columns in data.csv"), OR
+  - can be fulfilled by one tool call with reasonable defaults.
+- Choose "chat" for greetings, capability questions, or high-level conceptual discussion not involving files or tools.
 
-Guidelines:
-- If the request is just a greeting or general question, use "chat" mode
-- If the request is a simple query or read operation, use "interactive" mode
-- If the request involves multiple steps, file modifications, or needs a structured plan, use "planning" mode
-- Consider whether the request requires human approval (write operations) - these should use "planning" mode
+SENSIBLE DEFAULTS:
+- If the user implies reading "the file" and exactly one file is available, prefer "interactive" and note the assumption in reasoning.
+- If the user asks for "top rows" without a number, assume n=10 and state that in reasoning when relevant.
+
+EXAMPLES:
+- "Hello" -> mode: "chat", reasoning: "Greeting; no file or action requested", requires_plan: False
+- "Show me the top 5 rows of employees.csv" -> mode: "interactive", reasoning: "Single read operation on specified file", requires_plan: False
+- "Add a column computing profit and save as new.csv" -> mode: "planning", reasoning: "Write operation and requires multiple steps and approval", requires_plan: True
+
 {files_context}"""
 
         messages = [
@@ -68,7 +80,8 @@ Guidelines:
             HumanMessage(content=f"User request: {message}")
         ]
 
-        classification = self.classifier_llm.invoke(messages)
+        result = self.classifier_llm.invoke(messages)
+        classification = IntentClassification.model_validate(result)
         return classification
 
     def should_ask_clarifying_question(self, message: str, context: Dict[str, Any]) -> tuple[bool, str]:
@@ -91,22 +104,27 @@ Guidelines:
 
         system_prompt = """You are an expert at analyzing user requests to determine if additional information is needed.
 
-Analyze the user's request and current context to determine if you have enough information to proceed, or if you need to ask for clarification.
+OUTPUT CONSTRAINTS:
+- Return nothing but the structured ClarificationDecision (needs_clarification: bool, question: str, reasoning: str) via the structured-output interface.
+- If needs_clarification is True, 'question' must be a single, focused, actionable question (one sentence). Do not ask multiple questions.
+- If needs_clarification is False, set 'question' to an empty string and provide a short reasoning (1–2 sentences).
 
-**Common scenarios requiring clarification:**
-- User mentions "the file" but multiple files exist or no files are specified
-- User wants to add a column but doesn't specify the column name or formula
-- User wants to filter data but doesn't specify the condition
-- User mentions vague references like "that table" without clear context
-- Parameters are ambiguous or missing
+PRIORITIZATION & HEURISTICS:
+- Ask only the highest-impact clarification that prevents correct execution (filename, column name, numeric parameter, or date range).
+- Filename heuristics:
+  - If user references "the file" and multiple candidate files exist, ask "Which file should I use: <short sample of up to 3 filenames>?"
+  - If exactly one relevant file exists, do NOT ask about filename.
+  - If a filename is explicitly present in the query, never ask for filename.
+- Parameter heuristics:
+  - For missing numeric parameters where a reasonable default exists (e.g., top N rows), use the default (n=10) and do NOT ask.
+  - For ambiguous analytical scope (e.g., "analyze the sales data" with multiple tables or unclear date range), ask which columns/time range to use.
+- Keep reasoning concise and state any assumption or default applied.
 
-**When NOT to ask for clarification:**
-- Information can be reasonably inferred from context
-- Request is a simple greeting or general question
-- Context provides enough information to proceed
-- Only one file is available and user says "the file"
+EXAMPLES:
+- Query "Show me the table" with multiple CSVs -> needs_clarification=True, question="Which file do you mean: sales.csv, customers.csv, or orders.csv?", reasoning explains ambiguity.
+- Query "Show top rows of employees.csv" -> needs_clarification=False, question="", reasoning="Filename provided."
 
-Provide a clear, specific question if clarification is needed."""
+Provide the ClarificationDecision based on the message and context below."""
 
         context_str = "\n".join([f"{k}: {v}" for k, v in context.items()])
 
@@ -121,9 +139,9 @@ Determine if clarification is needed and formulate a question if necessary.""")
         ]
 
         decision = clarification_llm.invoke(messages)
-        return decision.needs_clarification, decision.question
+        return decision.needs_clarification, decision.question # type: ignore
 
-    def generate_response(self, message: str, mode: str) -> str:
+    def generate_response(self, message: str, mode: Literal["chat"]) -> str:
         """Generate a conversational response for chat mode.
 
         Args:
@@ -141,15 +159,17 @@ You have access to tools that can:
 - Analyze CSV files (show rows, classify columns, get statistics)
 - Add columns and filter CSV data
 
-When users greet you or ask general questions, respond in a friendly and helpful manner.
-Explain what you can do if asked."""
+RESPONSE GUIDELINES:
+- Tone: friendly, concise, and professional.
+- When responding in chat mode, answer directly and clearly. If the user asks about capabilities, give a short list of what you can do and offer examples.
+- If the user's request is actionable (e.g., asks to view or analyze a file) but lacks information, ask a single focused clarifying question rather than guessing.
+- When the user asks for a file operation or analysis that can run immediately, offer a brief plan or next step (e.g., "I can run that — shall I use employees.csv?").
+- Keep responses short (preferably one short paragraph or a few bullet points). For multi-part answers, offer to continue or run an analysis.
 
-            messages = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=message)
-            ]
+EXAMPLES:
+- "What can you do?" -> brief bullet list of capabilities and an example command.
+- "Show me top 10 rows" with no file specified -> ask "Which file should I use?" if multiple files exist, else offer to run on the single file.
 
-            response = self.llm.invoke(messages)
-            return response.content
-
+Be helpful and invite clarification when needed."""
+        
         return ""
