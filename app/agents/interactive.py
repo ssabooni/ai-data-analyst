@@ -29,7 +29,12 @@ class InteractiveAgent:
         self.task_llm = self.llm.with_structured_output(TaskExecution)
         self.response_llm = self.llm.with_structured_output(ResponseGeneration)
 
-    def process_query(self, query: str, available_files: Union[list, None] = None, context: Union[Dict[str, Any], None] = None) -> Dict[str, Any]:
+    def process_query(
+            self,
+            query: str,
+            available_files: Union[list, None] = None,
+            context: Union[Dict[str, Any], None] = None,
+            conversation_history: Union[list, None] = None) -> Dict[str, Any]:
         """Process a simple query using LLM to determine tool and arguments.
 
         Args:
@@ -48,17 +53,26 @@ class InteractiveAgent:
         if context:
             additional_context = "\n\nAdditional context:\n" + "\n".join(f"  {k}: {v}" for k, v in context.items())
 
+        history_context = ""
+        if conversation_history and len(conversation_history) > 1:
+            # Include recent conversation for context
+            recent_history = conversation_history[-6:]
+            history_lines = []
+            for msg in recent_history:
+                role = "User" if hasattr(msg, 'type') and msg.type == "human" else "Assistant"
+                content = msg.content if hasattr(msg, 'content') else str(msg)
+                history_lines.append(f"{role}: {content}")
+            history_context = f"\n\nRecent conversation:\n" + "\n".join(history_lines)
+
         # Step 1: LLM determines which tool to use and with what arguments
         task_prompt = f"""You are an expert at analyzing user queries and selecting the appropriate tool to answer them.
 
 Available tools (choose exactly one):
-- list_files(directory: Optional[str])
-- read_file(filename: str, directory: Optional[str])
-- get_file_info(filename: str, directory: Optional[str])
-- analyze_table(filename: str, directory: Optional[str])
-- show_top_rows(filename: str, n: int, directory: Optional[str])
-- classify_columns(filename: str, directory: Optional[str])
-- get_csv_statistics(filename: str, directory: Optional[str])
+- analyze_table(filename: str, directory: Optional[str]) - Get comprehensive CSV analysis and description
+- show_top_rows(filename: str, n: int, directory: Optional[str]) - Display first N rows
+- classify_columns(filename: str, directory: Optional[str]) - Classify column data types and content
+- get_csv_statistics(filename: str, directory: Optional[str]) - Statistical summary of numeric columns
+- query_csv(filename: str, condition: str, directory: Optional[str]) - Query and display rows matching a condition (read-only)
 
 GOAL:
 Analyze the user's query and return a single JSON object that exactly matches the TaskExecution schema:
@@ -86,6 +100,7 @@ DEFAULTS:
 - For analyze_table: use {{ "filename": "<resolved_filename>" }}
 - For show_top_rows: if user specifies a number, use it; otherwise default to {{ "n": 10 }}.
 - For classify_columns and get_csv_statistics: include only {{ "filename": "<resolved_filename>" }} unless other parameters are explicitly requested.
+- For query_csv: provide {{"filename": "the_file.csv", "condition": "row['column'] == 'value'"}}
 
 ERROR/AMBIGUITY HANDLING:
 - If you must guess a filename because the query is ambiguous, make an explicit statement in 'reasoning' describing the heuristic used.
@@ -99,7 +114,7 @@ EXAMPLES (must be strictly JSON as above):
 
 Now, given the available files and context below, determine the single best tool and exact arguments to use for the user's query, and return ONLY the JSON object described above.
 
-{files_context}{additional_context}
+{files_context}{additional_context}{history_context}
 
 User query: {query}"""
 
@@ -112,6 +127,8 @@ User query: {query}"""
             SystemMessage(content='{"tool_name": "analyze_table", "tool_args": {"filename": "data.csv"}, "reasoning": "User wants a comprehensive analysis of the structure of data.csv"}'),
             HumanMessage(content='User query: "Get statistics for sales.csv"\n\nDetermine which tool to use and with what arguments.'),
             SystemMessage(content='{"tool_name": "get_csv_statistics", "tool_args": {"filename": "sales.csv"}, "reasoning": "User wants statistical summary of numeric columns in sales.csv"}'),
+            HumanMessage(content='User query: "Find engineering employees in employees.csv"\n\nDetermine which tool to use and with what arguments.'),
+            SystemMessage(content='{"tool_name": "query_csv", "tool_args": {"filename": "employees.csv", "condition": "row[\'department\'] == \'Engineering\'"}, "reasoning": "User wants to filter and display rows where department is Engineering"}'),
             HumanMessage(content=f"User query: {query}\n\nDetermine which tool to use and with what arguments.")
         ]
 

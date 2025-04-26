@@ -12,13 +12,14 @@ from app.agents.orchestrator import OrchestratorAgent
 from app.agents.planner import PlannerAgent
 from app.agents.executor import ExecutorAgent
 from app.agents.interactive import InteractiveAgent
-
+from app.agents.memory import MemoryManager
 
 # Initialize agents
 orchestrator = OrchestratorAgent()
 planner = PlannerAgent()
 executor = ExecutorAgent()
 interactive = InteractiveAgent()
+memory_manager = MemoryManager()
 
 UPLOADS_DIR = os.getenv("UPLOADS_DIR", "/app/uploads")
 
@@ -43,16 +44,26 @@ def orchestrator_node(state: AgentState) -> AgentState:
     # Get available files
     available_files = get_available_files()
 
-    # Classify intent using LLM
-    classification = orchestrator.classify_intent(user_message_str, available_files)
 
-    # Update state with mode and intent
+    # Update shared memory with new information from conversation
+    current_memory = state.get("memory", {})
+    updated_memory = memory_manager.extract_memory_updates(state["messages"], current_memory)
+
+    # Classify intent using LLM with conversation history for context
+    classification = orchestrator.classify_intent(
+        user_message_str,
+        available_files,
+        conversation_history=state["messages"]
+    )
+
+    # Update state with mode, intent, and memory
     return {
         **state,
         "mode": classification.mode,
         "intent": classification.reasoning,
         "available_files": available_files,
-        "next_agent": classification.mode
+        "next_agent": classification.mode,
+        "memory": updated_memory
     }
 
 
@@ -80,8 +91,17 @@ def chat_node(state: AgentState) -> AgentState:
     user_message = last_message.content if hasattr(last_message, 'content') else str(last_message)
     user_message_str = normalize_user_message(user_message)
 
-    # Generate response using LLM
-    response = orchestrator.generate_response(user_message_str, "chat")
+        # Get memory context
+    memory = state.get("memory") or {}
+    memory_context = memory_manager.get_memory_context(memory)
+
+    # Generate response using LLM with memory and conversation history
+    response = orchestrator.generate_response(
+        user_message_str,
+        "chat",
+        memory_context=memory_context,
+        conversation_history=state["messages"]
+    )
 
     # Add response to messages
     return {
@@ -108,11 +128,12 @@ def interactive_node(state: AgentState) -> AgentState:
             "requires_approval": False
         }
 
-    # Process the query
+        # Process the query (with conversation history)
     result = interactive.process_query(
         user_message_str,
         available_files=state.get("available_files", []),
-        context={"mode": "interactive"}
+        context={"mode": "interactive"},
+        conversation_history=state["messages"]
     )
 
     # Add response to messages

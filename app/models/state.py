@@ -42,6 +42,9 @@ class AgentState(TypedDict):
 
     # Error state
     error: Optional[str]
+    
+    # Shared memory across agents - stores user info, context, preferences
+    memory: Optional[Dict[str, Any]]
 
 
 class PlanningState(TypedDict):

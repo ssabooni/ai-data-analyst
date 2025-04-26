@@ -1,7 +1,7 @@
 """Orchestrator agent that routes requests to appropriate sub-agents."""
 from typing import Literal, Dict, Any, Union
 from langchain_openai import ChatOpenAI
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, BaseMessage
 from pydantic import BaseModel, Field
 
 
@@ -26,12 +26,13 @@ class OrchestratorAgent:
         self.llm = ChatOpenAI(model=model, temperature=0)
         self.classifier_llm = self.llm.with_structured_output(IntentClassification)
 
-    def classify_intent(self, message: str, available_files: list | None = None) -> IntentClassification:
+    def classify_intent(self, message: str, available_files: list | None = None, conversation_history: list | None= None) -> IntentClassification:
         """Classify user intent to determine routing.
 
         Args:
-            message: User's message
+            message: User's current message
             available_files: List of available files in the workspace
+            conversation_history: Recent conversation messages for context
 
         Returns:
             IntentClassification with mode and reasoning
@@ -39,6 +40,17 @@ class OrchestratorAgent:
         files_context = ""
         if available_files:
             files_context = f"\n\nAvailable files: {', '.join(available_files)}"
+
+        history_context = ""
+        if conversation_history and len(conversation_history) > 1:
+            # Include last 3 message pairs for context
+            recent_history = conversation_history[-6:]
+            history_lines = []
+            for msg in recent_history:
+                role = "User" if hasattr(msg, 'type') and msg.type == "human" else "Assistant"
+                content = msg.content if hasattr(msg, 'content') else str(msg)
+                history_lines.append(f"{role}: {content}")
+            history_context = f"\n\nRecent conversation:\n" + "\n".join(history_lines)
 
         system_prompt = f"""You are an intent classification agent. Your job is to analyze user requests and determine the appropriate mode of operation.
 
@@ -73,7 +85,7 @@ EXAMPLES:
 - "Show me the top 5 rows of employees.csv" -> mode: "interactive", reasoning: "Single read operation on specified file", requires_plan: False
 - "Add a column computing profit and save as new.csv" -> mode: "planning", reasoning: "Write operation and requires multiple steps and approval", requires_plan: True
 
-{files_context}"""
+{files_context}{history_context}"""
 
         messages = [
             SystemMessage(content=system_prompt),
@@ -141,18 +153,20 @@ Determine if clarification is needed and formulate a question if necessary.""")
         decision = clarification_llm.invoke(messages)
         return decision.needs_clarification, decision.question # type: ignore
 
-    def generate_response(self, message: str, mode: Literal["chat"]) -> str:
+    def generate_response(self, message: str, mode: Literal["chat"], memory_context: str = "", conversation_history: Union[list, None] = None) -> str:
         """Generate a conversational response for chat mode.
 
         Args:
             message: User's message
             mode: Current mode
+            memory_context: Formatted memory context
+            conversation_history: Recent conversation messages
 
         Returns:
             Response string
         """
         if mode == "chat":
-            system_prompt = """You are a helpful AI assistant that can help with file operations and CSV data analysis.
+            system_prompt = f"""You are a helpful AI assistant that can help with file operations and CSV data analysis.
 
 You have access to tools that can:
 - List, read, write, and delete files
@@ -170,6 +184,31 @@ EXAMPLES:
 - "What can you do?" -> brief bullet list of capabilities and an example command.
 - "Show me top 10 rows" with no file specified -> ask "Which file should I use?" if multiple files exist, else offer to run on the single file.
 
-Be helpful and invite clarification when needed."""
-        
+Be helpful and invite clarification when needed. {memory_context}"""
+            
+            messages: list[BaseMessage] = [SystemMessage(content=system_prompt)]
+
+            # Add recent conversation history for context
+            if conversation_history and len(conversation_history) > 1:
+                # Include last 3 message pairs
+                recent = conversation_history[-6:]
+                for msg in recent:
+                    messages.append(msg)
+
+            # Add current message
+            messages.append(HumanMessage(content=message))
+
+            response = self.llm.invoke(messages)
+            content = response.content
+            if isinstance(content, str):
+                return content
+            elif isinstance(content, list):
+                # Join list elements as string, handling dicts if present
+                return "\n".join(
+                    item if isinstance(item, str) else str(item)
+                    for item in content
+                )
+            else:
+                return str(content)
+
         return ""

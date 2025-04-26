@@ -50,7 +50,8 @@ async def chat(request: ChatRequest):
             "approval_data": None,
             "next_agent": None,
             "results": [],
-            "error": None
+            "error": None,
+            "memory": {}
         }
 
         # Invoke the workflow

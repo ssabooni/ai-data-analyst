@@ -194,6 +194,52 @@ def filter_csv(
 
 
 @tool
+def get_top_rows_by_column(
+    filename: str,
+    column: str,
+    n: int = 1,
+    condition: str = "",
+    output_filename: str = "",
+    directory: Optional[str] = None
+) -> str:
+    target_dir = directory or UPLOADS_DIR
+    input_path = os.path.join(target_dir, filename)
+
+    try:
+        if not os.path.exists(input_path):
+            return f"File not found: {filename}"
+
+        df = pd.read_csv(input_path)
+
+        # Apply filter condition if provided
+        if condition:
+            try:
+                df = df[df.apply(lambda row: eval(condition), axis=1)]
+            except Exception as e:
+                return f"Error evaluating condition: {str(e)}"
+
+        if len(df) == 0:
+            return "No rows match the filter condition"
+
+        # Sort by column and get top N
+        if column not in df.columns:
+            return f"Column '{column}' not found in {filename}"
+
+        top_df = df.nlargest(n, column)
+
+        # Save or return
+        if output_filename:
+            output_path = os.path.join(target_dir, output_filename)
+            top_df.to_csv(output_path, index=False)
+            return f"Successfully saved top {len(top_df)} row(s) to {output_filename}"
+        else:
+            return f"Top {n} row(s) by {column}:\n\n" + top_df.to_string()
+
+    except Exception as e:
+        return f"Error getting top rows from {filename}: {str(e)}"
+
+
+@tool
 def get_csv_statistics(filename: str, directory: Optional[str] = None) -> str:
     target_dir = directory or UPLOADS_DIR
     file_path = os.path.join(target_dir, filename)
@@ -222,8 +268,44 @@ def get_csv_statistics(filename: str, directory: Optional[str] = None) -> str:
         return f"Error getting statistics for {filename}: {str(e)}"
 
 
+@tool
+def query_csv(
+    filename: str,
+    condition: str,
+    directory: Optional[str] = None
+) -> str:
+    target_dir = directory or UPLOADS_DIR
+    file_path = os.path.join(target_dir, filename)
+
+    try:
+        if not os.path.exists(file_path):
+            return f"File not found: {filename}"
+
+        df = pd.read_csv(file_path)
+
+        if len(df) == 0:
+            return f"The file {filename} is empty."
+
+        # Filter rows
+        try:
+            filtered_df = df[df.apply(lambda row: eval(condition), axis=1)]
+        except Exception as e:
+            return f"Error evaluating condition: {str(e)}"
+
+        if len(filtered_df) == 0:
+            return f"No rows match the condition: {condition}"
+
+        result = f"Found {len(filtered_df)} rows matching condition: {condition}\n\n"
+        result += filtered_df.to_string()
+
+        return result
+
+    except Exception as e:
+        return f"Error querying {filename}: {str(e)}"
+
+
 # List of tools that require approval
-APPROVAL_REQUIRED_TOOLS = ["add_column_to_csv", "filter_csv"]
+APPROVAL_REQUIRED_TOOLS = ["add_column_to_csv", "filter_csv", "get_top_rows_by_column"]
 
 
 def get_csv_tools() -> List:
@@ -233,5 +315,7 @@ def get_csv_tools() -> List:
         classify_columns,
         add_column_to_csv,
         filter_csv,
-        get_csv_statistics
+        get_csv_statistics,
+        query_csv,
+        get_top_rows_by_column
     ]
